@@ -6,11 +6,14 @@ on:
         description: comma-separated dev task ids (one job each)
         required: true
       model:
-        description: model id for the harness (google-cloud/<id>)
-        default: gemini-3.8-flash
+        description: model_api for the harness (google-cloud/<id> or gemini/<id>)
+        default: gemini/gemma-4-26b-a4b-it
       judge:
-        description: judge model on the proxy
-        default: gemini-4-argon
+        description: judge model (proxy name, or AI Studio model for gemini/ runs)
+        default: gemma-4-31b-it
+      extra_env:
+        description: extra serve env, KEY=VALUE separated by spaces
+        default: "TPM_LIMIT=15000 COMPACT_AT_TOKENS=11000"
       ref:
         description: harness git ref
         default: main
@@ -71,10 +74,12 @@ jobs:
         env:
           MODEL: ${{ inputs.model }}
           CAP: ${{ inputs.cap_min }}
+          EXTRA: ${{ inputs.extra_env }}
         run: |
           cd harness
-          sed -i "s#^model_api: .*#model_api: google-cloud/${MODEL}#" submission.yaml
+          sed -i "s#^model_api: .*#model_api: ${MODEL}#" submission.yaml
           printf '  TIME_CAP_SEC: "%s"\n' "$((CAP*60))" >> submission.yaml
+          for kv in $EXTRA; do k=${kv%%=*}; v=${kv#*=}; grep -q "^  $k:" submission.yaml && sed -i "s#^  $k:.*#  $k: \"$v\"#" submission.yaml || printf '  %s: "%s"\n' "$k" "$v" >> submission.yaml; done
           cat submission.yaml
 
       - name: Tools
@@ -84,6 +89,7 @@ jobs:
           ~/.local/bin/uv tool install -q harbor==0.20.0 --with websockets
 
       - name: Model proxy
+        if: startsWith(inputs.model, 'google-cloud/')
         env:
           GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
           VERTEXAI_PROJECT: ${{ secrets.VERTEXAI_PROJECT }}
@@ -101,13 +107,17 @@ jobs:
       - name: Run task
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           JUDGE: ${{ inputs.judge }}
+          MODEL: ${{ inputs.model }}
           TASK: ${{ matrix.task }}
         run: |
           umask 077
           cd ple
-          { echo "MODEL_PROXY_URL=http://localhost:4000"; echo "MODEL_PROXY_KEY=$MODEL_PROXY_KEY";
-            echo "JUDGE_MODEL=$JUDGE"; echo "HF_TOKEN=$HF_TOKEN"; } > "$RUNNER_TEMP/local.env"
+          { echo "HF_TOKEN=$HF_TOKEN"; echo "JUDGE_MODEL=$JUDGE"
+            if [ -n "${MODEL_PROXY_KEY:-}" ]; then echo "MODEL_PROXY_URL=http://localhost:4000"; echo "MODEL_PROXY_KEY=$MODEL_PROXY_KEY"
+            else echo "GEMINI_API_KEY=$GEMINI_API_KEY"; echo "JUDGE_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai"; echo "JUDGE_API_KEY=$GEMINI_API_KEY"; fi
+          } > "$RUNNER_TEMP/local.env"
           set +e
           ~/.local/bin/uv run python eval/run.py ../harness --env-file "$RUNNER_TEMP/local.env" \
             --tasks "$TASK" --trials 1 --no-export --out "$RUNNER_TEMP/out" > "$RUNNER_TEMP/run.log" 2>&1
