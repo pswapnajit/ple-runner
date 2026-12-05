@@ -137,9 +137,11 @@ jobs:
           PASS: ${{ secrets.RUN_PASSPHRASE }}
           TASK: ${{ matrix.task }}
         run: |
+          set +e
           cd "$RUNNER_TEMP"; mkdir -p out
-          cp proxy.log out/ 2>/dev/null; cp run.log out/ 2>/dev/null
-          sudo chown -R "$USER" out 2>/dev/null || true
+          cp proxy.log run.log out/ 2>/dev/null
+          sudo chown -R "$USER" out 2>/dev/null
+          set -e
           tar czf - --exclude='*.tar' out 2>/dev/null | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -out "$TASK.tgz.enc"
           ls -la "$TASK.tgz.enc"
 
