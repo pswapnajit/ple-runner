@@ -1,0 +1,141 @@
+name: eval
+on:
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: comma-separated dev task ids (one job each)
+        required: true
+      model:
+        description: model id for the harness (google-cloud/<id>)
+        default: gemini-3.8-flash
+      judge:
+        description: judge model on the proxy
+        default: gemini-4-argon
+      ref:
+        description: harness git ref
+        default: main
+      cap_min:
+        description: harness time cap in minutes (CI jobs end at 6 h)
+        default: "240"
+      tag:
+        description: label for this run
+        default: run
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tasks: ${{ steps.t.outputs.tasks }}
+    steps:
+      - id: t
+        env:
+          TASKS: ${{ inputs.tasks }}
+        run: echo "tasks=$(python3 -c 'import json,os;print(json.dumps([t.strip() for t in os.environ["TASKS"].split(",") if t.strip()]))')" >> "$GITHUB_OUTPUT"
+
+  task:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        task: ${{ fromJson(needs.plan.outputs.tasks) }}
+    steps:
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /usr/local/.ghcup "$AGENT_TOOLSDIRECTORY" || true
+          sudo docker image prune --all --force >/dev/null || true
+          df -h / | tail -1; nproc; free -g | head -2
+
+      - name: Kit
+        run: |
+          git clone -q https://github.com/google-research/ple.git ple
+          cd ple && git checkout -q 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
+
+      - name: Harness
+        env:
+          DEPLOY_KEY: ${{ secrets.HARNESS_DEPLOY_KEY }}
+          REF: ${{ inputs.ref }}
+        run: |
+          mkdir -p ~/.ssh && printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/hk && chmod 600 ~/.ssh/hk
+          ssh-keyscan -q github.com >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/hk" git clone -q git@github.com:pswapnajit/ple-harness.git harness
+          cd harness && git checkout -q "$REF" && rm -f ~/.ssh/hk
+          echo "harness $(git rev-parse HEAD)"
+
+      - name: Configure entry
+        env:
+          MODEL: ${{ inputs.model }}
+          CAP: ${{ inputs.cap_min }}
+        run: |
+          cd harness
+          sed -i "s#^model_api: .*#model_api: google-cloud/${MODEL}#" submission.yaml
+          printf '  TIME_CAP_SEC: "%s"\n' "$((CAP*60))" >> submission.yaml
+          cat submission.yaml
+
+      - name: Tools
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          ~/.local/bin/uv tool install -q harbor==0.20.0 --with websockets
+
+      - name: Model proxy
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          VERTEXAI_PROJECT: ${{ secrets.VERTEXAI_PROJECT }}
+        run: |
+          umask 077
+          printf '%s' "$GCP_SA_KEY" > "$RUNNER_TEMP/sa.json"
+          KEY=$(openssl rand -hex 24); echo "::add-mask::$KEY"
+          echo "MODEL_PROXY_KEY=$KEY" >> "$GITHUB_ENV"
+          cd ple
+          GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/sa.json" MODEL_PROXY_KEY="$KEY" VERTEXAI_PROJECT="$VERTEXAI_PROJECT" \
+            nohup kit/model_proxy/start.sh > "$RUNNER_TEMP/proxy.log" 2>&1 &
+          for i in $(seq 1 90); do curl -fs localhost:4000/health/liveliness >/dev/null && break; sleep 2; done
+          curl -fs localhost:4000/health/liveliness && echo " proxy up"
+
+      - name: Run task
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          JUDGE: ${{ inputs.judge }}
+          TASK: ${{ matrix.task }}
+        run: |
+          umask 077
+          cd ple
+          { echo "MODEL_PROXY_URL=http://localhost:4000"; echo "MODEL_PROXY_KEY=$MODEL_PROXY_KEY";
+            echo "JUDGE_MODEL=$JUDGE"; echo "HF_TOKEN=$HF_TOKEN"; } > "$RUNNER_TEMP/local.env"
+          set +e
+          ~/.local/bin/uv run python eval/run.py ../harness --env-file "$RUNNER_TEMP/local.env" \
+            --tasks "$TASK" --trials 1 --no-export --out "$RUNNER_TEMP/out" > "$RUNNER_TEMP/run.log" 2>&1
+          echo "exit=$?"
+          python3 - "$RUNNER_TEMP/out/results.json" <<'PY' || true
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          for t in r.get("tasks", r.get("results", [])) if isinstance(r, dict) else []:
+              if isinstance(t, dict):
+                  print({k: t.get(k) for k in ("task", "id", "score", "status", "runtime_sec", "cost_usd") if k in t})
+          print("mean", r.get("mean") if isinstance(r, dict) else None)
+          PY
+
+      - name: Seal outputs
+        if: always()
+        env:
+          PASS: ${{ secrets.RUN_PASSPHRASE }}
+          TASK: ${{ matrix.task }}
+        run: |
+          cd "$RUNNER_TEMP"
+          cp proxy.log out/ 2>/dev/null; cp run.log out/ 2>/dev/null
+          sudo chown -R "$USER" out 2>/dev/null || true
+          tar czf - --exclude='*.tar' out 2>/dev/null | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -out "$TASK.tgz.enc"
+          ls -la "$TASK.tgz.enc"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ inputs.tag }}-${{ matrix.task }}
+          path: ${{ runner.temp }}/${{ matrix.task }}.tgz.enc
+          retention-days: 30
