@@ -96,7 +96,7 @@ jobs:
           GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/sa.json" MODEL_PROXY_KEY="$KEY" VERTEXAI_PROJECT="$VERTEXAI_PROJECT" \
             nohup kit/model_proxy/start.sh > "$RUNNER_TEMP/proxy.log" 2>&1 &
           for i in $(seq 1 90); do curl -fs localhost:4000/health/liveliness >/dev/null && break; sleep 2; done
-          curl -fs localhost:4000/health/liveliness && echo " proxy up"
+          curl -fs localhost:4000/health/liveliness && echo " proxy up" || { tail -20 "$RUNNER_TEMP/proxy.log"; exit 1; }
 
       - name: Run task
         env:
@@ -127,7 +127,7 @@ jobs:
           PASS: ${{ secrets.RUN_PASSPHRASE }}
           TASK: ${{ matrix.task }}
         run: |
-          cd "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"; mkdir -p out
           cp proxy.log out/ 2>/dev/null; cp run.log out/ 2>/dev/null
           sudo chown -R "$USER" out 2>/dev/null || true
           tar czf - --exclude='*.tar' out 2>/dev/null | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -out "$TASK.tgz.enc"
