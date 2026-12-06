@@ -29,9 +29,16 @@ on:
       tag:
         description: label for this run
         default: run
+      regrade_run:
+        description: re-grade only - id of an earlier run whose judge gradings failed (no harness run)
+        default: ""
+      regrade_tag:
+        description: tag of that earlier run
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   plan:
@@ -121,6 +128,10 @@ jobs:
           JUDGE: ${{ inputs.judge }}
           MODEL: ${{ inputs.model }}
           TASK: ${{ matrix.task }}
+          REGRADE_RUN: ${{ inputs.regrade_run }}
+          REGRADE_TAG: ${{ inputs.regrade_tag }}
+          RUN_PASS: ${{ secrets.RUN_PASSPHRASE }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           umask 077
           if [ -n "$BASE_URL" ]; then
@@ -157,10 +168,17 @@ jobs:
             else echo "GEMINI_API_KEY=$GEMINI_API_KEY"; echo "JUDGE_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai"; echo "JUDGE_API_KEY=$GEMINI_API_KEY"; fi
           } > "$RUNNER_TEMP/local.env"
           set +e
+          if [ -n "$REGRADE_RUN" ]; then
+            gh run download "$REGRADE_RUN" -R "$GITHUB_REPOSITORY" -n "$REGRADE_TAG-$TASK" -D "$RUNNER_TEMP/prev"
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:RUN_PASS -in "$RUNNER_TEMP/prev/$TASK.tgz.enc" | tar xzf - -C "$RUNNER_TEMP"
+            mv "$RUNNER_TEMP/out/run.log" "$RUNNER_TEMP/out/run.orig.log" 2>/dev/null
+            ~/.local/bin/uv run python eval/run.py --regrade "$RUNNER_TEMP/out" --env-file "$RUNNER_TEMP/local.env" > "$RUNNER_TEMP/run.log" 2>&1
+          else
           EXTRA_ARGS=(); [ -n "$BASE_URL" ] && EXTRA_ARGS=(--model-base-url "$BASE_URL")
           ~/.local/bin/uv run python eval/run.py ../harness --env-file "$RUNNER_TEMP/local.env" "${EXTRA_ARGS[@]}" \
             --tasks "$TASK" --trials 1 --no-export --out "$RUNNER_TEMP/out" > "$RUNNER_TEMP/run.log" 2>&1
-          echo "exit=$?"
+          fi
+          echo "exit=$?"; tail -15 "$RUNNER_TEMP/run.log"
           python3 - "$RUNNER_TEMP/out/results.json" <<'PY' || true
           import json, sys
           r = json.load(open(sys.argv[1]))
