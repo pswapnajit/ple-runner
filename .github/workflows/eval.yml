@@ -14,6 +14,9 @@ on:
       base_url:
         description: OpenAI-compatible base URL for openai-compatible/<model> runs (key = NVIDIA_API_KEY secret)
         default: ""
+      parallel:
+        description: max concurrent task jobs
+        default: '6'
       extra_env:
         description: extra serve env, KEY=VALUE separated by spaces
         default: "TPM_LIMIT=15000 COMPACT_AT_TOKENS=11000"
@@ -47,7 +50,7 @@ jobs:
     timeout-minutes: 355
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: ${{ fromJSON(inputs.parallel || '6') }}
       matrix:
         task: ${{ fromJson(needs.plan.outputs.tasks) }}
     steps:
@@ -120,10 +123,37 @@ jobs:
           TASK: ${{ matrix.task }}
         run: |
           umask 077
+          if [ -n "$BASE_URL" ]; then
+            # verifier containers get no DNS under the allowlist; run.py rewrites a localhost judge to the
+            # docker bridge IP, so relay judge calls through this runner
+            cat > "$RUNNER_TEMP/relay.py" <<'PY'
+          import http.server, os, sys, urllib.request, urllib.error
+          UP = os.environ["BASE_URL"].rstrip("/")
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_POST(self):
+                  body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                  path = self.path[3:] if self.path.startswith("/v1") else self.path
+                  req = urllib.request.Request(UP + path, data=body, method="POST", headers={
+                      "Content-Type": "application/json", "Authorization": self.headers.get("Authorization", "")})
+                  try:
+                      with urllib.request.urlopen(req, timeout=900) as r:
+                          code, data = r.status, r.read()
+                  except urllib.error.HTTPError as e:
+                      code, data = e.code, e.read()
+                  except Exception as e:
+                      code, data = 502, str(e).encode()
+                  self.send_response(code); self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+              def log_message(self, *a): pass
+          http.server.ThreadingHTTPServer(("0.0.0.0", 8765), H).serve_forever()
+          PY
+            nohup python3 "$RUNNER_TEMP/relay.py" > "$RUNNER_TEMP/relay.log" 2>&1 &
+            sleep 2
+          fi
           cd ple
           { echo "HF_TOKEN=$HF_TOKEN"; echo "JUDGE_MODEL=$JUDGE"
             if [ -n "${MODEL_PROXY_KEY:-}" ]; then echo "MODEL_PROXY_URL=http://localhost:4000"; echo "MODEL_PROXY_KEY=$MODEL_PROXY_KEY"
-            elif [ -n "$BASE_URL" ]; then echo "MODEL_API_KEY=$NVIDIA_API_KEY"; echo "JUDGE_BASE_URL=$BASE_URL"; echo "JUDGE_API_KEY=$NVIDIA_API_KEY"
+            elif [ -n "$BASE_URL" ]; then echo "MODEL_API_KEY=$NVIDIA_API_KEY"; echo "JUDGE_BASE_URL=http://localhost:8765/v1"; echo "JUDGE_API_KEY=$NVIDIA_API_KEY"
             else echo "GEMINI_API_KEY=$GEMINI_API_KEY"; echo "JUDGE_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai"; echo "JUDGE_API_KEY=$GEMINI_API_KEY"; fi
           } > "$RUNNER_TEMP/local.env"
           set +e
