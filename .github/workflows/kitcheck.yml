@@ -1,0 +1,105 @@
+name: kitcheck
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: harness git ref
+        default: main
+      upstream_model:
+        description: model the local stand-in proxy forwards google-cloud/* requests to (NVIDIA API catalog)
+        default: nvidia/nemotron-3-ultra-550b-a55b
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /usr/local/.ghcup "$AGENT_TOOLSDIRECTORY" || true
+          df -h / | tail -1
+
+      - name: Kit
+        run: git clone -q https://github.com/google-research/ple.git ple
+
+      - name: Harness
+        env:
+          DEPLOY_KEY: ${{ secrets.HARNESS_DEPLOY_KEY }}
+          REF: ${{ inputs.ref }}
+        run: |
+          mkdir -p ~/.ssh && printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/hk && chmod 600 ~/.ssh/hk
+          ssh-keyscan -q github.com >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/hk" git clone -q git@github.com:pswapnajit/ple-harness.git harness
+          cd harness && git checkout -q "$REF" && rm -f ~/.ssh/hk
+          echo "harness $(git rev-parse HEAD)"; cat submission.yaml
+
+      - name: Tools
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Stand-in model proxy
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          UPSTREAM_MODEL: ${{ inputs.upstream_model }}
+        run: |
+          umask 077
+          KEY=$(openssl rand -hex 24); echo "::add-mask::$KEY"
+          echo "MODEL_PROXY_KEY=$KEY" >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/proxy.py" <<'PY'
+          # Serves the google-cloud model names on :4000 (OpenAI Chat Completions) and forwards to NVIDIA's API
+          # catalog, so kit check can run without a Vertex AI project. docs/models.md allows any such proxy.
+          import http.server, json, os, urllib.request, urllib.error
+          UP = "https://integrate.api.nvidia.com/v1"
+          KEY, NV, MODEL = os.environ["MODEL_PROXY_KEY"], os.environ["NVIDIA_API_KEY"], os.environ["UPSTREAM_MODEL"]
+          class H(http.server.BaseHTTPRequestHandler):
+              def _ok(self):
+                  if self.headers.get("Authorization", "") != f"Bearer {KEY}":
+                      self.send_response(401); self.end_headers(); return False
+                  return True
+              def do_GET(self):
+                  if self.path.startswith("/health"):
+                      self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
+                  if not self._ok(): return
+                  data = json.dumps({"object": "list", "data": [{"id": "gemini-4-neon", "object": "model"}]}).encode()
+                  self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(data)
+              def do_POST(self):
+                  if not self._ok(): return
+                  body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                  body["model"] = MODEL
+                  path = self.path[3:] if self.path.startswith("/v1") else self.path
+                  req = urllib.request.Request(UP + path, data=json.dumps(body).encode(), method="POST",
+                      headers={"Content-Type": "application/json", "Authorization": f"Bearer {NV}"})
+                  try:
+                      r = urllib.request.urlopen(req, timeout=900); code = r.status
+                  except urllib.error.HTTPError as e:
+                      r = e; code = e.code
+                  except Exception as e:
+                      self.send_response(502); self.end_headers(); self.wfile.write(str(e).encode()); return
+                  self.send_response(code)
+                  self.send_header("Content-Type", r.headers.get("Content-Type", "application/json")); self.end_headers()
+                  while True:
+                      chunk = r.read(4096) if not hasattr(r, "read1") else r.read1(4096)
+                      if not chunk: break
+                      self.wfile.write(chunk); self.wfile.flush()
+              def log_message(self, f, *a): print(f % a, flush=True)
+          http.server.ThreadingHTTPServer(("0.0.0.0", 4000), H).serve_forever()
+          PY
+          MODEL_PROXY_KEY="$KEY" nohup python3 "$RUNNER_TEMP/proxy.py" > "$RUNNER_TEMP/proxy.log" 2>&1 &
+          sleep 2; curl -fs localhost:4000/health && echo " proxy up"
+
+      - name: kit check
+        run: |
+          cd ple
+          printf 'MODEL_PROXY_URL=http://localhost:4000\nMODEL_PROXY_KEY=%s\n' "$MODEL_PROXY_KEY" > "$RUNNER_TEMP/kit.env"
+          set +e
+          ~/.local/bin/uv run python -m kit check ../harness --env-file "$RUNNER_TEMP/kit.env" 2>&1 | tee "$RUNNER_TEMP/check.txt"
+          echo "kit check exit ${PIPESTATUS[0]}"
+          ~/.local/bin/uv run python -m kit artifacts ../harness 2>&1 | tee "$RUNNER_TEMP/artifacts.txt"
+          echo "kit artifacts exit ${PIPESTATUS[0]}"
+          tail -40 "$RUNNER_TEMP/proxy.log"
+          for f in ~/.cache/plebench/*/build.log; do echo "== $f"; tail -30 "$f"; done
+          true
