@@ -73,12 +73,19 @@ jobs:
                   path = self.path[3:] if self.path.startswith("/v1") else self.path
                   req = urllib.request.Request(UP + path, data=json.dumps(body).encode(), method="POST",
                       headers={"Content-Type": "application/json", "Authorization": f"Bearer {NV}"})
-                  try:
-                      r = urllib.request.urlopen(req, timeout=900); code = r.status
-                  except urllib.error.HTTPError as e:
-                      r = e; code = e.code
-                  except Exception as e:
-                      self.send_response(502); self.end_headers(); self.wfile.write(str(e).encode()); return
+                  import time
+                  for attempt in range(12):  # the shared NVIDIA key is rate-limited: back off on 429/5xx
+                      try:
+                          r = urllib.request.urlopen(req, timeout=900); code = r.status
+                      except urllib.error.HTTPError as e:
+                          r = e; code = e.code
+                      except Exception as e:
+                          r = None; code = 502; err = str(e)
+                      if code in (429, 500, 502, 503, 504) and attempt < 11:
+                          time.sleep(min(60, 5 * (attempt + 1))); continue
+                      break
+                  if r is None:
+                      self.send_response(502); self.end_headers(); self.wfile.write(err.encode()); return
                   self.send_response(code)
                   self.send_header("Content-Type", r.headers.get("Content-Type", "application/json")); self.end_headers()
                   while True:
